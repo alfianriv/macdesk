@@ -38,7 +38,7 @@ import kotlin.math.hypot
  * Trackpad mode: move = cursor, tap = click, tap-then-drag = drag, double-tap = double click
  * Both:          2-finger drag = scroll, pinch = local zoom, 3-finger tap = toolbar
  */
-class DeskView(context: Context, private val client: Client, private val prefs: StreamPrefs) : FrameLayout(context) {
+class DeskView(context: Context, private var client: Client, private val prefs: StreamPrefs) : FrameLayout(context) {
 
     private val scale = prefs.scale
     private val surface = SurfaceView(context)
@@ -48,6 +48,13 @@ class DeskView(context: Context, private val client: Client, private val prefs: 
         setBackgroundColor(Color.argb(150, 0, 0, 0))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         setPadding(16, 8, 16, 8)
+        visibility = GONE
+    }
+    private val status = TextView(context).apply {
+        setTextColor(Color.WHITE)
+        setBackgroundColor(Color.argb(170, 0, 0, 0))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        setPadding(32, 16, 32, 16)
         visibility = GONE
     }
     private val toolbar = Toolbar(context, this)
@@ -71,6 +78,7 @@ class DeskView(context: Context, private val client: Client, private val prefs: 
         // cursor: size = Mac points * scale (phone px per point) * zoom
         addView(cursorView, LayoutParams(0, 0))
         addView(stats, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START))
+        addView(status, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         addView(toolbar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {}
@@ -85,6 +93,19 @@ class DeskView(context: Context, private val client: Client, private val prefs: 
         super.onSizeChanged(w, h, oldw, oldh)
         surface.holder.setFixedSize(w, h)  // rotation => new size => surfaceChanged => new hello
         resetZoom()
+    }
+
+    /** Reconnect: swap in a fresh connection and re-send hello for the current surface. */
+    fun setClient(c: Client) {
+        client = c
+        val holder = surface.holder
+        if (holder.surface.isValid && width > 0) c.attach(holder.surface, width, height)
+    }
+
+    /** null hides the status banner. */
+    fun showStatus(text: String?) {
+        status.text = text
+        status.visibility = if (text == null) GONE else VISIBLE
     }
 
     // --- zoom -------------------------------------------------------------------------------

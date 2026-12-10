@@ -28,8 +28,17 @@ swift build -c release
 First run asks for **Screen Recording** and **Accessibility** for the terminal you run it from
 (System Settings → Privacy & Security). Restart the agent after granting.
 
-The agent prints a token (stored in `~/.macdesk-token`, override with `MACDESK_TOKEN`). The phone needs it
-to connect. Traffic is **not encrypted**: use it on a trusted LAN or over Tailscale.
+On first run (and with `--pair`) the agent prints a **pairing QR code**. Scan it with the phone camera:
+it opens MacDesk and saves the Mac (name, LAN + VPN addresses, port, secret). The secret lives in
+`~/.macdesk/secret` (override with `MACDESK_TOKEN`); treat the QR like a password.
+
+### Security
+
+Every connection is encrypted and mutually authenticated with the paired 256-bit secret:
+both sides exchange 32 random bytes, derive per-connection keys with HKDF-SHA256, and send AES-256-GCM
+frames with implicit sequential nonces (replays and reordering fail). The secret itself never crosses
+the network. `android/app/src/test/.../SecureChannelTest.kt` pins the wire format against RFC 5869 and
+reference frames. A VPN (Tailscale/WireGuard) on top is still recommended for remote use; keep it updated.
 
 `CGVirtualDisplay` is a private API: fine for personal use, not App Store safe.
 
@@ -41,7 +50,15 @@ gradle assembleDebug          # or open the folder in Android Studio
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Enter the Mac IP (or Tailscale name), port and token → Connect. Back disconnects. Stream options:
+Tap a paired Mac to connect (or add one manually / paste a pairing link). Long-press to forget it.
+Back disconnects.
+
+- Addresses are raced in order (LAN first, VPN 400 ms later); a Bonjour hit for that Mac goes in front,
+  so a new DHCP address on the LAN is picked up automatically.
+- Drops (no data for 3 s, Wi-Fi ↔ mobile switch) reconnect automatically with backoff; the Mac display
+  and your zoom stay as they were.
+
+Stream options:
 
 - **UI scale**: 2 = Retina, 3 = bigger UI (less desktop space)
 - **Quality %**: encodes at a fraction of the screen size and scales up on the phone (50 = light for slow links)
@@ -76,6 +93,6 @@ modifiers (Win/Meta key = ⌘, Alt = ⌥). Keys are sent as US-layout key codes.
 - **F0** spike: virtual display at phone size, H.264 stream, basic touch ✅
 - **F1** input: trackpad mode, modifier toolbar, pinch zoom, Bluetooth/DeX keyboard + mouse ✅
 - **F2** stream for remote/VPN: adaptive bitrate, HEVC, 120 Hz, local cursor, stats overlay, quality presets ✅
-- **F3** connection: saved hosts (LAN first, then VPN), auto-reconnect, QR pairing, Bonjour, TLS
+- **F3** connection: QR pairing, saved hosts (LAN first, then VPN), Bonjour, auto-reconnect, encrypted channel ✅
 - **F4** integration: clipboard sync, audio, file transfer, Wake-on-LAN
 - **F5** polish: menu bar app + login item, Android UI, DeX/tablet layout, CI builds

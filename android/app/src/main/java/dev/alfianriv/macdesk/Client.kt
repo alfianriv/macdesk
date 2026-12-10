@@ -8,13 +8,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.AEADBadTagException
 import kotlin.concurrent.thread
 
 /** What the phone asks the Mac for; sent in every hello. */
@@ -26,21 +30,26 @@ data class StreamPrefs(
 )
 
 /**
- * One TCP connection to macdesk-agent.
- * Out: newline JSON. In: [u32 len][u8 flags][payload] — see the protocol comment in the agent's main.swift.
+ * One encrypted TCP connection to macdesk-agent — see the protocol comment in the agent's main.swift.
+ * Addresses are raced (LAN first, the next one 400 ms later) and the first to connect wins.
  */
 class Client(
-    private val host: String,
+    private val addresses: List<String>,
     private val port: Int,
-    private val token: String,
+    private val secret: ByteArray,
     private val prefs: StreamPrefs,
-    private val onInfo: (JSONObject) -> Unit,   // reader thread
-    private val onError: (String) -> Unit,
+    private val onInfo: (JSONObject) -> Unit,                  // reader thread
+    private val onError: (msg: String, retry: Boolean) -> Unit, // any thread, once
 ) {
-    private val socket = Socket()
-    // Single writer thread: connect runs first, so every later send is ordered after it.
+    private var socket = Socket()
+    private lateinit var out: DataOutputStream
+    @Volatile private var channel: SecureChannel? = null
+    // Single writer thread: connect + handshake run first, so every later send is ordered after it
+    // (and frame counters stay in wire order).
     private val writer = Executors.newSingleThreadExecutor()
     @Volatile private var closed = false
+    @Volatile private var sentAny = false
+    @Volatile private var receivedAny = false
 
     private val lock = Any()
     private var surface: Surface? = null
@@ -56,12 +65,42 @@ class Client(
 
     fun connect() = writer.execute {
         try {
+            socket = connectAny()
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(host, port), 4000)
-            thread(name = "macdesk-read") { readLoop() }
+            socket.soTimeout = 3000  // agent pings every 500 ms; silence = dead link => reconnect
+            out = DataOutputStream(socket.getOutputStream())
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 1 shl 16))
+            val clientNonce = SecureChannel.randomBytes(32)
+            out.write(clientNonce); out.flush()
+            val serverNonce = ByteArray(32).also { input.readFully(it) }
+            channel = SecureChannel(secret, clientNonce, serverNonce)
+            thread(name = "macdesk-read") { readLoop(input) }
         } catch (e: Exception) {
-            fail("Connect failed: ${e.message}")
+            fail("Can't reach ${addresses.joinToString()}: ${e.message}", retry = true)
         }
+    }
+
+    private fun connectAny(): Socket {
+        require(addresses.isNotEmpty()) { "no address" }
+        val results = LinkedBlockingQueue<Result<Socket>>()
+        val sockets = addresses.map { Socket() }
+        val done = AtomicBoolean(false)
+        addresses.forEachIndexed { i, addr ->
+            thread(name = "macdesk-dial-$addr") {
+                Thread.sleep(i * 400L)
+                if (done.get()) return@thread results.put(Result.failure(IllegalStateException("cancelled")))
+                results.put(runCatching { sockets[i].apply { connect(InetSocketAddress(addr, port), 4000) } })
+            }
+        }
+        var lastError: Throwable? = null
+        repeat(addresses.size) {
+            results.take().onSuccess { winner ->
+                done.set(true)
+                sockets.filter { it !== winner }.forEach { runCatching { it.close() } }
+                return winner
+            }.onFailure { lastError = it }
+        }
+        throw lastError ?: IllegalStateException("connect failed")
     }
 
     /** Surface (re)sized: tell the Mac to rebuild its virtual display at this size. */
@@ -73,7 +112,7 @@ class Client(
         // hint the compositor so 120 Hz panels don't drop to 60 for "video"
         runCatching { s.setFrameRate(prefs.fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
         send(
-            JSONObject().put("t", "hello").put("token", token).put("w", w).put("h", h)
+            JSONObject().put("t", "hello").put("w", w).put("h", h)
                 .put("scale", prefs.scale).put("fps", prefs.fps).put("q", prefs.quality)
                 .put("codecs", JSONArray(if (HEVC_SUPPORTED) listOf("hevc", "h264") else listOf("h264")))
                 .put("lc", prefs.localCursor)
@@ -88,10 +127,13 @@ class Client(
     fun send(msg: JSONObject) {
         if (closed) return
         writer.execute {
+            val ch = channel ?: return@execute  // connect failed; fail() already reported it
             try {
-                socket.getOutputStream().apply { write((msg.toString() + "\n").toByteArray()); flush() }
+                val frame = ch.seal(msg.toString().toByteArray())
+                out.writeInt(frame.size); out.write(frame); out.flush()
+                sentAny = true
             } catch (e: Exception) {
-                fail("Disconnected: ${e.message}")
+                fail("Disconnected: ${e.message}", retry = true)
             }
         }
     }
@@ -106,22 +148,31 @@ class Client(
         detach()
     }
 
-    private fun readLoop() {
+    private fun readLoop(input: DataInputStream) {
+        val ch = channel!!
         try {
-            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 1 shl 16))
             while (!closed) {
                 val len = input.readInt()
-                val flags = input.readUnsignedByte()
-                val buf = ByteArray(len)
-                input.readFully(buf)
+                if (len !in 16..(64 shl 20)) throw AEADBadTagException("bad frame length $len")
+                val frame = ByteArray(len).also { input.readFully(it) }
+                val plain = ch.open(frame)
+                receivedAny = true
+                val flags = plain[0].toInt() and 0xff
+                val buf = plain.copyOfRange(1, plain.size)
                 when (flags) {
                     FLAG_PING -> send(JSONObject().put("t", "pong").put("ts", ByteBuffer.wrap(buf).long))
                     FLAG_JSON -> onJson(JSONObject(String(buf)))
                     else -> onVideo(flags, buf)
                 }
             }
+        } catch (e: AEADBadTagException) {
+            fail("Mac's key doesn't match this pairing. Re-pair with the QR code.", retry = false)
+        } catch (e: EOFException) {
+            // The agent hangs up right away when our frames don't decrypt with its secret.
+            if (sentAny && !receivedAny) fail("Mac rejected this phone (wrong token?). Re-pair with the QR code.", retry = false)
+            else fail("Disconnected", retry = true)
         } catch (e: Exception) {
-            fail("Disconnected: ${e.message}")
+            fail("Disconnected: ${e.message}", retry = true)
         }
     }
 
@@ -170,7 +221,7 @@ class Client(
                 codec.releaseOutputBuffer(index, true)  // render immediately, no pacing
                 decoded.incrementAndGet()
             }
-            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) { fail("Decoder error: ${e.diagnosticInfo}") }
+            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) { fail("Decoder error: ${e.diagnosticInfo}", retry = true) }
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
         })
         // Encoded size may be smaller than the surface ("quality"); the decoder scales to fit.
@@ -195,10 +246,11 @@ class Client(
         lastConfig = null
     }
 
-    private fun fail(msg: String) {
+    private fun fail(msg: String, retry: Boolean) {
         if (closed) return
         closed = true
-        onError(msg)
+        runCatching { socket.close() }
+        onError(msg, retry)
     }
 
     companion object {

@@ -4,12 +4,14 @@ import Foundation
 import Network
 
 // Wire protocol (single TCP connection):
-//   client -> agent : newline-delimited JSON
-//       {"t":"hello","token":"..","w":1440,"h":3120,"scale":2,"fps":120,"q":1.0,"codecs":["hevc","h264"],"lc":true}
+//   handshake: client 32 random bytes -> agent 32 random bytes; then every message is a
+//   SecureChannel frame [u32 BE len][AES-GCM ciphertext+tag] (see Secure.swift).
+//   client -> agent : one JSON object per frame
+//       {"t":"hello","w":1440,"h":3120,"scale":2,"fps":120,"q":1.0,"codecs":["hevc","h264"],"lc":true}
 //           (re-sent on rotate/resize; q = encode-size fraction, lc = client draws the cursor)
 //       {"t":"mv|dn|up","x":0..1,"y":0..1,"b":0|1,"m":[..]} {"t":"sc",..} {"t":"txt","s"} {"t":"key",..}
 //       {"t":"pong","ts":<echo of ping>}
-//   agent -> client : [u32 BE payload length][u8 flags][payload]
+//   agent -> client : frame plaintext = [u8 flags][payload]
 //       flags 1 = codec config, 2 = keyframe, 0 = delta frame (Annex-B video)
 //       flags 4 = ping (u64 BE ms), 8 = JSON (stream info, stats, cursor)
 
@@ -17,16 +19,8 @@ let args = CommandLine.arguments
 let port = args.firstIndex(of: "--port").flatMap { UInt16(args[$0 + 1]) } ?? 7070
 let mirrorMain = !args.contains("--extend")
 
-// Shared secret so random LAN devices can't drive the Mac. Persisted so the phone only enters it once.
-let tokenFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".macdesk-token")
-let token: String = {
-    if let t = ProcessInfo.processInfo.environment["MACDESK_TOKEN"] { return t }
-    if let t = try? String(contentsOf: tokenFile).trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
-    let t = String(UUID().uuidString.prefix(8)).lowercased()
-    try? t.write(to: tokenFile, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenFile.path)
-    return t
-}()
+let secret = loadSecret()
+let hostName = Host.current().localizedName ?? "Mac"
 
 enum Flag {
     static let config: UInt8 = 1, key: UInt8 = 2, ping: UInt8 = 4, json: UInt8 = 8
@@ -39,6 +33,7 @@ final class Session {
     private var display: VirtualDisplay?
     private var streamer: Streamer?
     private var buffer = Data()
+    private var channel: SecureChannel?
     private var authed = false
     private var timer: DispatchSourceTimer?
 
@@ -79,22 +74,41 @@ final class Session {
             guard let self else { return }
             if let data {
                 buffer.append(data)
-                while let nl = buffer.firstIndex(of: 10) {
-                    let line = buffer[buffer.startIndex..<nl]
-                    buffer = Data(buffer[(nl + 1)...])
-                    if let m = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { handle(m) }
-                }
+                guard process() else { close(); return }
             }
             if done || err != nil { close(); return }
             receive()
         }
     }
 
+    /// Handshake, then decrypt frames. false = protocol/auth failure: drop the client.
+    private func process() -> Bool {
+        if channel == nil {
+            guard buffer.count >= 32 else { return true }
+            let serverNonce = randomBytes(32)
+            channel = SecureChannel(secret: secret, clientNonce: Data(buffer.prefix(32)), serverNonce: serverNonce, isServer: true)
+            buffer = Data(buffer.dropFirst(32))
+            conn.send(content: serverNonce, completion: .contentProcessed { _ in })
+        }
+        while buffer.count >= 4 {
+            let len = buffer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            guard len <= 1 << 20 else { return false }
+            guard buffer.count >= 4 + len else { break }
+            let frame = Data(buffer.dropFirst(4).prefix(len))
+            buffer = Data(buffer.dropFirst(4 + len))
+            guard let plain = try? channel?.open(frame) else {
+                print("rejected client: bad key (wrong token?)")
+                return false
+            }
+            authed = true  // decrypting at all proves the client holds the secret
+            if let m = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] { handle(m) }
+        }
+        return true
+    }
+
     private func handle(_ m: [String: Any]) {
         switch m["t"] as? String {
         case "hello":
-            guard m["token"] as? String == token else { print("bad token, dropping client"); close(); return }
-            authed = true
             setup(m)
         case "pong":
             if authed, let ts = m["ts"] as? Double { onRtt(now() - ts) }
@@ -206,12 +220,15 @@ final class Session {
         }
         if flags & Flag.key != 0 { dropping = false }
         pending += 1
-        lock.unlock()
+        defer { lock.unlock() }  // seal + enqueue under the lock: frame counters must match wire order
 
-        var packet = Data(capacity: payload.count + 5)
-        withUnsafeBytes(of: UInt32(payload.count).bigEndian) { packet.append(contentsOf: $0) }
-        packet.append(flags)
-        packet.append(payload)
+        var plain = Data(capacity: payload.count + 1)
+        plain.append(flags)
+        plain.append(payload)
+        guard let channel, let sealed = try? channel.seal(plain) else { pending -= 1; return }
+        var packet = Data(capacity: sealed.count + 4)
+        withUnsafeBytes(of: UInt32(sealed.count).bigEndian) { packet.append(contentsOf: $0) }
+        packet.append(sealed)
         conn.send(content: packet, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
             lock.lock(); pending -= 1; lock.unlock()
@@ -228,6 +245,9 @@ _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedVal
 let tcp = NWProtocolTCP.Options()
 tcp.noDelay = true
 let listener = try NWListener(using: NWParameters(tls: nil, tcp: tcp), on: NWEndpoint.Port(rawValue: port)!)
+// Bonjour: lets the phone find the current LAN address; "id" matches it to a paired host.
+listener.service = NWListener.Service(name: hostName, type: "_macdesk._tcp", domain: nil,
+                                      txtRecord: NWTXTRecord(["id": hostId(secret)]).data)
 var current: Session?  // ponytail: one client at a time; a new connection replaces the old one
 listener.newConnectionHandler = { conn in
     current?.close()
@@ -236,5 +256,15 @@ listener.newConnectionHandler = { conn in
     s.start()
 }
 listener.start(queue: .main)
-print("macdesk-agent listening on :\(port)  token: \(token)  mode: \(mirrorMain ? "mirror" : "extend")")
+let addresses = localAddresses()
+let pairURL = pairingURL(name: hostName, addresses: addresses, port: port, secret: secret)
+print("macdesk-agent on :\(port)  [\(addresses.joined(separator: ", "))]  mode: \(mirrorMain ? "mirror" : "extend")")
+let shownMarker = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".macdesk/qr-shown").path
+if args.contains("--pair") || !FileManager.default.fileExists(atPath: shownMarker) {
+    print("\nScan with the phone camera to pair (or paste the link into MacDesk):")
+    printQR(pairURL)
+    print(pairURL + "\n")
+    print("Shown on first run and with --pair. Treat it like a password.")
+    FileManager.default.createFile(atPath: shownMarker, contents: nil)
+}
 dispatchMain()
