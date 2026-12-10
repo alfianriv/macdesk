@@ -2,6 +2,8 @@ package dev.alfianriv.macdesk
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
@@ -9,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -27,6 +30,12 @@ class MainActivity : Activity() {
     private val discovery by lazy { Discovery(this) { runOnUiThread { renderHostList() } } }
     private val handler = Handler(Looper.getMainLooper())
     private var hostList: LinearLayout? = null
+    private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
+    private var lastClip: String? = null
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text != null && text != lastClip) { lastClip = text; client?.sendClip(text) }
+    }
 
     // active session
     private var host: Host? = null
@@ -48,14 +57,19 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         discovery.start()
-        handlePairIntent(intent)
         showHome()
+        handleIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handlePairIntent(intent)
-        if (client == null) showHome()
+        if (handleIntent(intent) && client == null) showHome()
+    }
+
+    /** true when it changed the host list (a pairing link). */
+    private fun handleIntent(intent: Intent?): Boolean = when (intent?.action) {
+        Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> { handleShare(intent); false }
+        else -> { handlePairIntent(intent); intent?.data != null }
     }
 
     /** macdesk://pair?... from the QR code (camera app) or a pasted link. */
@@ -117,15 +131,21 @@ class MainActivity : Activity() {
             text = "Draw cursor locally (feels instant over VPN)"
             isChecked = prefs.getBoolean("localCursor", true)
         }
+        val audio = CheckBox(this).apply {
+            text = "Play Mac audio (~1.5 Mbps)"
+            isChecked = prefs.getBoolean("audio", true)
+        }
         // read at connect time so edits apply without a separate save button
         streamPrefsReader = {
             prefs.edit().putString("scale", scale.text.toString()).putString("quality", quality.text.toString())
-                .putString("fps", fps.text.toString()).putBoolean("localCursor", cursor.isChecked).apply()
+                .putString("fps", fps.text.toString()).putBoolean("localCursor", cursor.isChecked)
+                .putBoolean("audio", audio.isChecked).apply()
             StreamPrefs(
                 scale = (scale.text.toString().toIntOrNull() ?: 2).coerceIn(1, 3),
                 fps = (fps.text.toString().toIntOrNull() ?: maxFps).coerceIn(30, 120),
                 quality = (quality.text.toString().toIntOrNull() ?: 100).coerceIn(50, 100) / 100.0,
                 localCursor = cursor.isChecked,
+                audio = audio.isChecked,
             )
         }
 
@@ -137,13 +157,13 @@ class MainActivity : Activity() {
                 addView(list)
                 addView(heading("Pair", 18f)); addView(link); addView(pairButton)
                 addView(heading("Add manually", 18f)); listOf(name, addrs, port, token, add).forEach(::addView)
-                addView(heading("Stream", 18f)); listOf(scale, quality, fps, cursor).forEach(::addView)
+                addView(heading("Stream", 18f)); listOf(scale, quality, fps, cursor, audio).forEach(::addView)
             })
         })
         renderHostList()
     }
 
-    private var streamPrefsReader: () -> StreamPrefs = { StreamPrefs(2, 60, 1.0, true) }
+    private var streamPrefsReader: () -> StreamPrefs = { StreamPrefs(2, 60, 1.0, true, true) }
 
     private fun renderHostList() {
         val list = hostList ?: return
@@ -158,9 +178,13 @@ class MainActivity : Activity() {
             text = if (nearby != null) "${h.name}  ● nearby" else h.name
             setOnClickListener { start(h, streamPrefsReader()) }
             setOnLongClickListener {
-                AlertDialog.Builder(this@MainActivity).setTitle("Forget ${h.name}?")
-                    .setPositiveButton("Forget") { _, _ -> hosts.remove(h); renderHostList() }
-                    .setNegativeButton("Cancel", null).show()
+                AlertDialog.Builder(this@MainActivity).setTitle(h.name)
+                    .setItems(arrayOf("Wake (Wake-on-LAN)", "Forget")) { _, which ->
+                        if (which == 0) wake(h)
+                        else AlertDialog.Builder(this@MainActivity).setTitle("Forget ${h.name}?")
+                            .setPositiveButton("Forget") { _, _ -> hosts.remove(h); renderHostList() }
+                            .setNegativeButton("Cancel", null).show()
+                    }.show()
                 true
             }
         })
@@ -171,6 +195,67 @@ class MainActivity : Activity() {
         textSize = size
         setPadding(0, 32, 0, 8)
     }
+
+    // --- share sheet: files -> ~/Downloads/MacDesk, text -> Mac clipboard -----------------------
+
+    @Suppress("DEPRECATION")  // typed getParcelable* overloads need API 33
+    private fun handleShare(intent: Intent) {
+        val uris: List<Uri> = if (intent.action == Intent.ACTION_SEND_MULTIPLE)
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+        else listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT).takeIf { uris.isEmpty() }
+        if (uris.isEmpty() && text == null) return
+
+        client?.let { return share(it, uris, text) }  // already connected: reuse the session
+        val all = hosts.all()
+        when (all.size) {
+            0 -> toast("Pair a Mac first")
+            1 -> shareVia(all[0], uris, text)
+            else -> AlertDialog.Builder(this).setTitle("Send to")
+                .setItems(all.map { it.name }.toTypedArray()) { _, i -> shareVia(all[i], uris, text) }.show()
+        }
+    }
+
+    private fun share(c: Client, uris: List<Uri>, text: String?) {
+        text?.let { c.sendClip(it); toast("Copied to the Mac clipboard") }
+        for (uri in uris) {
+            val (name, size) = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) to it.getLong(1) else null } ?: ("file" to -1L)
+            val input = contentResolver.openInputStream(uri) ?: continue
+            if (size < 0) { toast("Can't send $name: unknown size"); input.close(); continue }
+            c.sendFile(name, size, input)
+        }
+        if (uris.isNotEmpty()) toast("Sending ${uris.size} file(s) to the Mac…")
+    }
+
+    /** No session open: a short-lived connection (no hello, so no virtual display) just for the upload. */
+    private fun shareVia(h: Host, uris: List<Uri>, text: String?) {
+        var pending = uris.size
+        lateinit var c: Client
+        c = Client(
+            addressesFor(h), h.port, SecureChannel.decodeToken(h.token)!!, streamPrefsReader(), null,
+            onInfo = { json ->
+                if (json.has("saved")) runOnUiThread {
+                    val name = json.getString("saved")
+                    toast(if (name.isEmpty()) "A file failed to send" else "Saved to the Mac: Downloads/MacDesk/$name")
+                    if (--pending <= 0) c.close()
+                }
+            },
+            onError = { msg, _ -> runOnUiThread { toast(msg) } },
+        )
+        WakeOnLan.send(h.mac ?: "", h.addresses)
+        c.connect()
+        share(c, uris, text)
+        if (uris.isEmpty()) handler.postDelayed({ c.close() }, 3000)  // text only: give it time to go out
+    }
+
+    private fun wake(h: Host) {
+        if (h.mac == null) return toast("MAC unknown: connect once on the LAN, or re-pair")
+        WakeOnLan.send(h.mac, (listOfNotNull(discovery.found[h.id]) + h.addresses))
+        toast("Wake packet sent to ${h.name}")
+    }
+
+    private fun addressesFor(h: Host) = (listOfNotNull(discovery.found[h.id]) + h.addresses).distinct()
 
     // --- session ----------------------------------------------------------------------------
 
@@ -188,22 +273,34 @@ class MainActivity : Activity() {
         setContentView(d)
         d.requestFocus()
         d.showStatus("Connecting to ${h.name}…")
+        h.mac?.let { WakeOnLan.send(it, addressesFor(h)) }  // harmless if it's awake; wakes it if asleep on the LAN
         c.connect()
+        clipboard.addPrimaryClipChangedListener(clipListener)
         network = null
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback)
     }
 
     private fun newClient(): Client {
         val h = host!!
-        // Bonjour-found LAN address first (DHCP may have moved the Mac), then the paired ones.
-        val addresses = (listOfNotNull(discovery.found[h.id]) + h.addresses).distinct()
         lateinit var c: Client
+        // Bonjour-found LAN address first (DHCP may have moved the Mac), then the paired ones.
         c = Client(
-            addresses, h.port, SecureChannel.decodeToken(h.token)!!, stream!!,
+            addressesFor(h), h.port, SecureChannel.decodeToken(h.token)!!, stream!!,
+            Downloads(this) { name -> runOnUiThread { toast("Saved to Download/MacDesk/$name") } },
             onInfo = { json ->
                 runOnUiThread {
                     if (client !== c) return@runOnUiThread
                     if (json.has("w")) { desk?.showStatus(null); attempt = 0 }
+                    json.optString("clip").takeIf { json.has("clip") }?.let {
+                        lastClip = it
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Mac", it))
+                    }
+                    json.optString("mac").takeIf { it.isNotEmpty() && it != h.mac }?.let {
+                        host = h.copy(mac = it).also(hosts::save)
+                    }
+                    json.optString("saved").takeIf { json.has("saved") }?.let {
+                        toast(if (it.isEmpty()) "A file failed to send" else "Saved to the Mac: Downloads/MacDesk/$it")
+                    }
                     desk?.onInfo(json)
                 }
             },
@@ -239,6 +336,7 @@ class MainActivity : Activity() {
         client = null
         c.close()
         handler.removeCallbacksAndMessages(null)
+        clipboard.removePrimaryClipChangedListener(clipListener)
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) }
         desk = null
         if (goHome) showHome()

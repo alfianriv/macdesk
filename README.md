@@ -88,11 +88,22 @@ Toolbar: mode, keyboard, sticky ⌘ ⌥ ⌃ ⇧ (one-shot: apply to the next key
 Bluetooth / DeX keyboard and mouse are passed through: hover, left/right click, wheel, and keys with
 modifiers (Win/Meta key = ⌘, Alt = ⌥). Keys are sent as US-layout key codes.
 
+## Clipboard, audio, files, wake
+
+- **Clipboard**: text syncs both ways while connected. Sharing text to MacDesk puts it on the Mac clipboard.
+- **Audio**: Mac system audio plays on the phone (48 kHz stereo PCM, ~1.5 Mbps; toggle in Stream settings).
+  The Mac keeps playing locally too: mute its output if you only want it on the phone.
+- **Phone → Mac**: share any file(s) to MacDesk → `~/Downloads/MacDesk` (works without opening a session).
+- **Mac → phone**: drop files into `~/MacDesk/Send` (e.g. dragged in Finder over the remote session) →
+  phone `Download/MacDesk`. Files move to `~/MacDesk/Sent` after the phone confirms; unconfirmed ones resend.
+- **Wake-on-LAN**: the Mac's MAC comes with pairing (or the first connection). Every connect sends a magic
+  packet; long-press a Mac → Wake. Needs "Wake for network access" on the Mac and the phone on the same LAN.
+
 ## Roadmap
 
 - **F0** spike: virtual display at phone size, H.264 stream, basic touch ✅
 - **F1** input: trackpad mode, modifier toolbar, pinch zoom, Bluetooth/DeX keyboard + mouse ✅
 - **F2** stream for remote/VPN: adaptive bitrate, HEVC, 120 Hz, local cursor, stats overlay, quality presets ✅
 - **F3** connection: QR pairing, saved hosts (LAN first, then VPN), Bonjour, auto-reconnect, encrypted channel ✅
-- **F4** integration: clipboard sync, audio, file transfer, Wake-on-LAN
+- **F4** integration: clipboard sync, audio, file transfer, Wake-on-LAN ✅
 - **F5** polish: menu bar app + login item, Android UI, DeX/tablet layout, CI builds

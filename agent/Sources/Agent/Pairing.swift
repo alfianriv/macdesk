@@ -60,6 +60,34 @@ func printQR(_ text: String) {
     print(out)
 }
 
+/// MAC address of the interface that carries the LAN IPv4 (for Wake-on-LAN), "aa:bb:cc:dd:ee:ff".
+func macAddress() -> String? {
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0 else { return nil }
+    defer { freeifaddrs(ifaddr) }
+    let lan = localAddresses().first
+    var lanInterface: String?
+    var links: [String: String] = [:]
+    var p = ifaddr
+    while let a = p?.pointee {
+        defer { p = a.ifa_next }
+        guard let sa = a.ifa_addr else { continue }
+        let name = String(cString: a.ifa_name)
+        if sa.pointee.sa_family == UInt8(AF_INET) {
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0,
+               String(cString: host) == lan { lanInterface = name }
+        } else if sa.pointee.sa_family == UInt8(AF_LINK) {
+            let raw = UnsafeRawPointer(sa)
+            let dl = raw.assumingMemoryBound(to: sockaddr_dl.self).pointee
+            guard dl.sdl_alen == 6, let offset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) else { continue }
+            let bytes = (0..<6).map { raw.load(fromByteOffset: offset + Int(dl.sdl_nlen) + $0, as: UInt8.self) }
+            links[name] = bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+        }
+    }
+    return lanInterface.flatMap { links[$0] }
+}
+
 func pairingURL(name: String, addresses: [String], port: UInt16, secret: Data) -> String {
     var c = URLComponents()
     c.scheme = "macdesk"
@@ -69,6 +97,6 @@ func pairingURL(name: String, addresses: [String], port: UInt16, secret: Data) -
         .init(name: "a", value: addresses.joined(separator: ",")),
         .init(name: "p", value: String(port)),
         .init(name: "t", value: secret.base64url),
-    ]
+    ] + (macAddress().map { [URLQueryItem(name: "m", value: $0)] } ?? [])
     return c.string ?? ""
 }

@@ -10,10 +10,13 @@ import Network
 //       {"t":"hello","w":1440,"h":3120,"scale":2,"fps":120,"q":1.0,"codecs":["hevc","h264"],"lc":true}
 //           (re-sent on rotate/resize; q = encode-size fraction, lc = client draws the cursor)
 //       {"t":"mv|dn|up","x":0..1,"y":0..1,"b":0|1,"m":[..]} {"t":"sc",..} {"t":"txt","s"} {"t":"key",..}
-//       {"t":"pong","ts":<echo of ping>}
+//       {"t":"pong","ts":<echo of ping>}  {"t":"clip","s":text}
+//       {"t":"file","id","name","size"} ... binary frames [0x01][u32 id][bytes] ... {"t":"file_end","id"}
+//       {"t":"got","id"}  (phone saved a Mac -> phone file)
 //   agent -> client : frame plaintext = [u8 flags][payload]
 //       flags 1 = codec config, 2 = keyframe, 0 = delta frame (Annex-B video)
-//       flags 4 = ping (u64 BE ms), 8 = JSON (stream info, stats, cursor)
+//       flags 4 = ping (u64 BE ms), 8 = JSON (stream info, stats, cursor, clip, mac, file, file_end, saved)
+//       flags 16 = audio (48 kHz stereo s16le), 32 = file chunk [u32 id][bytes]
 
 let args = CommandLine.arguments
 let port = args.firstIndex(of: "--port").flatMap { UInt16(args[$0 + 1]) } ?? 7070
@@ -23,13 +26,16 @@ let secret = loadSecret()
 let hostName = Host.current().localizedName ?? "Mac"
 
 enum Flag {
-    static let config: UInt8 = 1, key: UInt8 = 2, ping: UInt8 = 4, json: UInt8 = 8
+    static let config: UInt8 = 1, key: UInt8 = 2, ping: UInt8 = 4, json: UInt8 = 8, audio: UInt8 = 16, file: UInt8 = 32
 }
 
 final class Session {
     private let conn: NWConnection
     private let input = Input()
     private let cursor = CursorWatcher()
+    private let clipboard = ClipboardSync()
+    private let inbox = FileInbox()
+    private let outbox = FileOutbox()
     private var display: VirtualDisplay?
     private var streamer: Streamer?
     private var buffer = Data()
@@ -57,7 +63,28 @@ final class Session {
 
     func close() {
         teardown()
+        clipboard.stop()
+        outbox.stop()
+        inbox.cancelAll()
         conn.cancel()
+    }
+
+    /// Per-connection services that don't need a display (a share-sheet upload connects without hello).
+    private func startServices() {
+        if let mac = macAddress() { sendJSON(["mac": mac]) }  // lets the phone Wake-on-LAN us later
+        clipboard.start { [weak self] in self?.sendJSON(["clip": $0]) }
+    }
+
+    /// Mac -> phone files only for a real session (hello); a share-sheet upload connection can't save them.
+    private func startOutbox() {
+        outbox.start(.init(
+            json: { [weak self] in self?.sendJSON($0) },
+            chunk: { [weak self] in self?.send(Flag.file, $0) },
+            canSend: { [weak self] in
+                guard let self else { return false }
+                lock.lock(); defer { lock.unlock() }
+                return pending <= 2
+            }))
     }
 
     private func teardown() {
@@ -100,8 +127,17 @@ final class Session {
                 print("rejected client: bad key (wrong token?)")
                 return false
             }
-            authed = true  // decrypting at all proves the client holds the secret
-            if let m = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] { handle(m) }
+            if !authed {
+                authed = true  // decrypting at all proves the client holds the secret
+                startServices()
+            }
+            if plain.first == 1 {  // file chunk: [0x01][u32 id][bytes]
+                guard plain.count >= 5 else { return false }
+                let id = plain.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
+                guard inbox.chunk(id: id, data: Data(plain.dropFirst(5))) else { sendJSON(["saved": "", "id": id]); continue }
+            } else if let m = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] {
+                handle(m)
+            }
         }
         return true
     }
@@ -110,8 +146,20 @@ final class Session {
         switch m["t"] as? String {
         case "hello":
             setup(m)
+            startOutbox()
+        case "got":
+            outbox.acknowledged(m["id"] as? Int ?? 0)
         case "pong":
-            if authed, let ts = m["ts"] as? Double { onRtt(now() - ts) }
+            if let ts = m["ts"] as? Double { onRtt(now() - ts) }
+        case "clip":
+            if let text = m["s"] as? String { clipboard.set(text) }
+        case "file":
+            inbox.begin(id: m["id"] as? Int ?? 0, name: m["name"] as? String ?? "file", size: m["size"] as? Int ?? 0)
+        case "file_end":
+            let id = m["id"] as? Int ?? 0
+            let saved = inbox.end(id: id)
+            if let saved { print("received ~/Downloads/MacDesk/\(saved)") }
+            sendJSON(["saved": saved ?? "", "id": id])  // "" = failed/incomplete
         default:
             guard authed, let display else { return }
             input.bounds = display.bounds
@@ -127,6 +175,7 @@ final class Session {
         let quality = min(max(m["q"] as? Double ?? 1, 0.5), 1)
         let wantsHevc = (m["codecs"] as? [String])?.contains("hevc") ?? false
         let localCursor = m["lc"] as? Bool ?? false
+        let audio = m["audio"] as? Bool ?? false
 
         // Point size must be whole and even; trims at most a few pixels off the phone size.
         let align = scale * 2
@@ -149,10 +198,11 @@ final class Session {
         let s = Streamer(
             displayID: d.id,
             config: .init(width: ew, height: eh, fps: fps, codec: wantsHevc ? .hevc : .h264,
-                          showsCursor: !localCursor, bitrate: maxBitrate / 2)
+                          showsCursor: !localCursor, bitrate: maxBitrate / 2, audio: audio)
         ) { [weak self] isConfig, isKey, data in
             self?.send(isConfig ? Flag.config : isKey ? Flag.key : 0, data)
         }
+        s.onAudio = { [weak self] in self?.send(Flag.audio, $0) }
         do { try s.prepare() } catch { print("encoder failed: \(error.localizedDescription)"); return }
         streamer = s
         print("virtual display \(d.id): \(pw)x\(ph) px @\(scale)x \(fps)Hz, encode \(ew)x\(eh) \(s.config.codec.rawValue)")
@@ -211,6 +261,10 @@ final class Session {
     /// then asks for a keyframe so the client recovers cleanly.
     private func send(_ flags: UInt8, _ payload: Data) {
         lock.lock()
+        if flags == Flag.audio && pending > 4 {  // stale audio is worse than a gap
+            lock.unlock()
+            return
+        }
         if flags == 0 && (dropping || pending > 4) {
             dropping = true
             droppedSinceProbe = true

@@ -14,11 +14,15 @@ final class Streamer: NSObject, SCStreamOutput {
         var codec: Codec
         var showsCursor: Bool
         var bitrate: Int
+        var audio: Bool
     }
 
     private let displayID: CGDirectDisplayID
     private(set) var config: Config
     private let queue = DispatchQueue(label: "macdesk.stream")
+    private let audioQueue = DispatchQueue(label: "macdesk.audio")
+    /// 48 kHz stereo s16le interleaved PCM chunks (when config.audio).
+    var onAudio: ((Data) -> Void)?
     /// (isConfig, isKey, Annex-B payload)
     private let output: (Bool, Bool, Data) -> Void
     private var stream: SCStream?
@@ -52,9 +56,17 @@ final class Streamer: NSObject, SCStreamOutput {
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.showsCursor = config.showsCursor
         cfg.queueDepth = 3
+        if config.audio {
+            // whole-system audio (all apps), not just this display
+            cfg.capturesAudio = true
+            cfg.sampleRate = 48000
+            cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = true
+        }
 
         let s = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: []), configuration: cfg, delegate: nil)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        if config.audio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
         try await s.startCapture()
         stream = s
     }
@@ -109,6 +121,7 @@ final class Streamer: NSObject, SCStreamOutput {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio { return emitAudio(sb) }
         guard type == .screen, sb.isValid, let encoder,
               let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
               let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
@@ -149,6 +162,37 @@ final class Streamer: NSObject, SCStreamOutput {
             i += 4 + len
         }
         output(false, isKey, data)
+    }
+
+    /// Float32 (interleaved or planar) -> s16le interleaved stereo.
+    // ponytail: raw PCM is ~1.5 Mbps; switch to Opus/AAC if audio bandwidth ever matters next to video
+    private func emitAudio(_ sb: CMSampleBuffer) {
+        guard let onAudio, sb.isValid,
+              let fmt = CMSampleBufferGetFormatDescription(sb),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM, asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0, asbd.mBitsPerChannel == 32
+        else { return }
+        let frames = CMSampleBufferGetNumSamples(sb)
+        let channels = Int(asbd.mChannelsPerFrame)
+        let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        guard frames > 0, channels > 0 else { return }
+
+        var out = Data(count: frames * 4)
+        try? sb.withAudioBufferList { abl, _ in
+            out.withUnsafeMutableBytes { raw in
+                let dst = raw.bindMemory(to: Int16.self)
+                for c in 0..<2 {
+                    let src = min(c, channels - 1)  // mono source -> both channels
+                    for f in 0..<frames {
+                        let sample: Float = planar
+                            ? abl[src].mData!.assumingMemoryBound(to: Float.self)[f]
+                            : abl[0].mData!.assumingMemoryBound(to: Float.self)[f * channels + src]
+                        dst[f * 2 + c] = Int16(max(-1, min(1, sample)) * 32767).littleEndian
+                    }
+                }
+            }
+        }
+        onAudio(out)
     }
 
     /// SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) as Annex-B.

@@ -27,6 +27,7 @@ data class StreamPrefs(
     val fps: Int,            // max frame rate (phone refresh rate by default)
     val quality: Double,     // encoded size as a fraction of the screen (0.5..1)
     val localCursor: Boolean,
+    val audio: Boolean,
 )
 
 /**
@@ -38,6 +39,7 @@ class Client(
     private val port: Int,
     private val secret: ByteArray,
     private val prefs: StreamPrefs,
+    private val downloads: Downloads?,                         // Mac -> phone files; reader thread only
     private val onInfo: (JSONObject) -> Unit,                  // reader thread
     private val onError: (msg: String, retry: Boolean) -> Unit, // any thread, once
 ) {
@@ -62,6 +64,8 @@ class Client(
     private var inputSlots = LinkedBlockingQueue<Int>()
     private var lastConfig: ByteArray? = null
     private val decoded = AtomicInteger()
+    private val fileIds = AtomicInteger()
+    private var audio: AudioPlayer? = null  // reader thread only
 
     fun connect() = writer.execute {
         try {
@@ -115,7 +119,7 @@ class Client(
             JSONObject().put("t", "hello").put("w", w).put("h", h)
                 .put("scale", prefs.scale).put("fps", prefs.fps).put("q", prefs.quality)
                 .put("codecs", JSONArray(if (HEVC_SUPPORTED) listOf("hevc", "h264") else listOf("h264")))
-                .put("lc", prefs.localCursor)
+                .put("lc", prefs.localCursor).put("audio", prefs.audio)
         )
     }
 
@@ -126,15 +130,42 @@ class Client(
 
     fun send(msg: JSONObject) {
         if (closed) return
-        writer.execute {
-            val ch = channel ?: return@execute  // connect failed; fail() already reported it
-            try {
-                val frame = ch.seal(msg.toString().toByteArray())
-                out.writeInt(frame.size); out.write(frame); out.flush()
-                sentAny = true
-            } catch (e: Exception) {
-                fail("Disconnected: ${e.message}", retry = true)
+        writer.execute { writeFrame(msg.toString().toByteArray()) }
+    }
+
+    fun sendClip(text: String) = send(JSONObject().put("t", "clip").put("s", text))
+
+    /**
+     * Phone -> Mac (~/Downloads/MacDesk). Each chunk is its own writer task, so input events keep
+     * flowing between chunks instead of waiting behind the whole file.
+     */
+    fun sendFile(name: String, size: Long, input: java.io.InputStream) = thread(name = "macdesk-upload") {
+        val id = fileIds.incrementAndGet()
+        send(JSONObject().put("t", "file").put("id", id).put("name", name).put("size", size))
+        input.use { src ->
+            val buf = ByteArray(256 * 1024)
+            while (true) {
+                val n = src.read(buf)
+                if (n < 0) break
+                val plain = ByteBuffer.allocate(5 + n).put(1).putInt(id).put(buf, 0, n).array()
+                val ok = runCatching { writer.submit<Boolean> { writeFrame(plain) }.get() }.getOrDefault(false)
+                if (!ok) return@thread
             }
+        }
+        send(JSONObject().put("t", "file_end").put("id", id))
+    }
+
+    /** Writer thread only. */
+    private fun writeFrame(plain: ByteArray): Boolean {
+        val ch = channel ?: return false  // connect failed; fail() already reported it
+        return try {
+            val frame = ch.seal(plain)
+            out.writeInt(frame.size); out.write(frame); out.flush()
+            sentAny = true
+            true
+        } catch (e: Exception) {
+            fail("Disconnected: ${e.message}", retry = true)
+            false
         }
     }
 
@@ -162,6 +193,8 @@ class Client(
                 when (flags) {
                     FLAG_PING -> send(JSONObject().put("t", "pong").put("ts", ByteBuffer.wrap(buf).long))
                     FLAG_JSON -> onJson(JSONObject(String(buf)))
+                    FLAG_AUDIO -> (audio ?: AudioPlayer().also { audio = it }).write(buf)
+                    FLAG_FILE -> downloads?.chunk(ByteBuffer.wrap(buf).int, buf, 4)
                     else -> onVideo(flags, buf)
                 }
             }
@@ -173,10 +206,18 @@ class Client(
             else fail("Disconnected", retry = true)
         } catch (e: Exception) {
             fail("Disconnected: ${e.message}", retry = true)
+        } finally {
+            audio?.release()
+            downloads?.abortAll()
         }
     }
 
     private fun onJson(json: JSONObject) {
+        json.optJSONObject("file")?.let { downloads?.start(it.getInt("id"), it.getString("name")) }
+        if (json.has("file_end")) {
+            val id = json.getInt("file_end")
+            if (downloads?.end(id) == true) send(JSONObject().put("t", "got").put("id", id))
+        }
         // stream info arrives before the first config of every (re)started stream
         if (json.has("w")) synchronized(lock) {
             mime = if (json.optString("codec") == "hevc") MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -258,6 +299,8 @@ class Client(
         const val FLAG_KEY = 2
         const val FLAG_PING = 4
         const val FLAG_JSON = 8
+        const val FLAG_AUDIO = 16
+        const val FLAG_FILE = 32
 
         /** Hardware HEVC decoder present? Software HEVC is too slow to be worth it. */
         val HEVC_SUPPORTED: Boolean by lazy {

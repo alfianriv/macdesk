@@ -20,6 +20,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- share sheet: files go to ~/Downloads/MacDesk, text to the Mac clipboard -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
             <!-- pairing QR from the agent: scanning it with the camera opens the app -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
