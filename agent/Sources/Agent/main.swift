@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -20,7 +21,7 @@ import Network
 
 let args = CommandLine.arguments
 let port = args.firstIndex(of: "--port").flatMap { UInt16(args[$0 + 1]) } ?? 7070
-let mirrorMain = !args.contains("--extend")
+var mirrorMain = !args.contains("--extend")  // toggled from the menu bar
 
 let secret = loadSecret()
 let hostName = Host.current().localizedName ?? "Mac"
@@ -42,6 +43,9 @@ final class Session {
     private var channel: SecureChannel?
     private var authed = false
     private var timer: DispatchSourceTimer?
+    private var lastHello: [String: Any]?
+    /// Menu bar status: peer description while a phone has a display, nil when gone.
+    var onPeer: ((String?) -> Void)?
 
     // send queue state (touched from the streamer queue and NWConnection callbacks)
     private let lock = NSLock()
@@ -61,7 +65,14 @@ final class Session {
         receive()
     }
 
+    /// Mirror/extend changed: rebuild the virtual display with the same phone size.
+    func rebuild() {
+        if let h = lastHello { setup(h) }
+    }
+
     func close() {
+        if lastHello != nil { onPeer?(nil) }
+        lastHello = nil
         teardown()
         clipboard.stop()
         outbox.stop()
@@ -145,8 +156,10 @@ final class Session {
     private func handle(_ m: [String: Any]) {
         switch m["t"] as? String {
         case "hello":
+            lastHello = m
             setup(m)
             startOutbox()
+            if case .hostPort(let host, _) = conn.endpoint { onPeer?("\(host)") }
         case "got":
             outbox.acknowledged(m["id"] as? Int ?? 0)
         case "pong":
@@ -223,7 +236,7 @@ final class Session {
         t.schedule(deadline: .now() + 0.5, repeating: 0.5)
         t.setEventHandler { [weak self] in
             guard let self, let s = streamer else { return }
-            withUnsafeBytes(of: UInt64(now()).bigEndian) { send(Flag.ping, Data($0)) }
+            withUnsafeBytes(of: UInt64(now()).bigEndian) { self.send(Flag.ping, Data($0)) }
             tick += 1
             if tick % 2 == 0 {
                 sendJSON(["rtt": Int(lastRtt), "kbps": s.config.bitrate / 1000, "efps": s.takeFrameCount(), "codec": s.config.codec.rawValue])
@@ -303,9 +316,11 @@ let listener = try NWListener(using: NWParameters(tls: nil, tcp: tcp), on: NWEnd
 listener.service = NWListener.Service(name: hostName, type: "_macdesk._tcp", domain: nil,
                                       txtRecord: NWTXTRecord(["id": hostId(secret)]).data)
 var current: Session?  // ponytail: one client at a time; a new connection replaces the old one
+var menuBar: MenuBar?
 listener.newConnectionHandler = { conn in
     current?.close()
     let s = Session(conn)
+    s.onPeer = { menuBar?.setPeer($0) }
     current = s
     s.start()
 }
@@ -313,6 +328,7 @@ listener.start(queue: .main)
 let addresses = localAddresses()
 let pairURL = pairingURL(name: hostName, addresses: addresses, port: port, secret: secret)
 print("macdesk-agent on :\(port)  [\(addresses.joined(separator: ", "))]  mode: \(mirrorMain ? "mirror" : "extend")")
+var showPairing = false
 let shownMarker = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".macdesk/qr-shown").path
 if args.contains("--pair") || !FileManager.default.fileExists(atPath: shownMarker) {
     print("\nScan with the phone camera to pair (or paste the link into MacDesk):")
@@ -320,5 +336,17 @@ if args.contains("--pair") || !FileManager.default.fileExists(atPath: shownMarke
     print(pairURL + "\n")
     print("Shown on first run and with --pair. Treat it like a password.")
     FileManager.default.createFile(atPath: shownMarker, contents: nil)
+    showPairing = true
 }
-dispatchMain()
+
+// Menu bar app (no Dock icon). The main run loop also drives the listener and timers on .main.
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let bar = MenuBar(pairURL: pairURL, mirror: mirrorMain)
+bar.onMirrorChange = { on in
+    mirrorMain = on
+    current?.rebuild()
+}
+menuBar = bar
+if showPairing { bar.showQR() }
+app.run()
