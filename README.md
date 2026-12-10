@@ -43,15 +43,29 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 Enter the Mac IP (or Tailscale name), port, token and scale (2 = Retina) → Connect. Back disconnects.
 
-| Gesture | Mac action |
-| --- | --- |
-| Tap / double-tap | Click / double-click |
-| Drag | Left-drag (select, move windows) |
-| Long-press or 2-finger tap | Right click |
-| 2-finger drag | Scroll |
-| 3-finger tap | Toggle keyboard |
+Two input modes, switched from the toolbar (**3-finger tap** shows/hides it):
 
-## Status
+| Gesture | Touch mode | Trackpad mode |
+| --- | --- | --- |
+| Tap | Click where you tap | Click at cursor |
+| Double-tap | Double-click | Double-click |
+| Drag | Left-drag | Move cursor |
+| Tap, then drag | — | Left-drag |
+| Long-press / 2-finger tap | Right click | Right click |
+| 2-finger drag | Scroll | Scroll |
+| Pinch | Local zoom (1:1 button resets) | Local zoom, follows cursor |
 
-F0 spike. Not yet: trackpad (relative cursor) mode, pinch zoom, modifier keys (⌘/⌥/⌃), clipboard sync,
-audio, encryption, Bonjour discovery.
+Toolbar: mode, keyboard, sticky ⌘ ⌥ ⌃ ⇧ (one-shot: apply to the next key or click), esc, tab, arrows,
+⌘Tab, Mission Control, Spotlight, zoom reset.
+
+Bluetooth / DeX keyboard and mouse are passed through: hover, left/right click, wheel, and keys with
+modifiers (Win/Meta key = ⌘, Alt = ⌥). Keys are sent as US-layout key codes.
+
+## Roadmap
+
+- **F0** spike: virtual display at phone size, H.264 stream, basic touch ✅
+- **F1** input: trackpad mode, modifier toolbar, pinch zoom, Bluetooth/DeX keyboard + mouse ✅
+- **F2** stream for remote/VPN: adaptive bitrate, HEVC, 120 Hz, local cursor, stats overlay, scale presets
+- **F3** connection: saved hosts (LAN first, then VPN), auto-reconnect, QR pairing, Bonjour, TLS
+- **F4** integration: clipboard sync, audio, file transfer, Wake-on-LAN
+- **F5** polish: menu bar app + login item, Android UI, DeX/tablet layout, CI builds
