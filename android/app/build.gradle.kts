@@ -15,10 +15,23 @@ android {
         versionName = "0.1.0"
     }
 
+    // Stable release key from CI secrets (see README); falls back to the debug key for local builds.
+    val releaseKeystore = rootProject.file("release.jks")
+    signingConfigs {
+        create("release") {
+            if (releaseKeystore.exists()) {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = "macdesk"
+                keyPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")  // personal sideload build
+            signingConfig = signingConfigs.getByName(if (releaseKeystore.exists()) "release" else "debug")
         }
     }
     compileOptions {

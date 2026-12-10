@@ -15,18 +15,23 @@ Rotating the phone sends a new `hello`; the agent rebuilds the virtual display a
 
 ## Mac agent
 
-Requires macOS 13+ and Xcode command line tools.
+Requires macOS 13+. Download `MacDesk-Agent.zip` from a GitHub release (or the latest CI run), unzip,
+move **MacDesk Agent.app** to Applications and open it (first time: right-click → Open, it's ad-hoc signed).
+It lives in the menu bar:
+
+- status (which phone is connected), **Pair a phone…** (QR window), **Mirror main screen** on/off,
+  **Open Send folder**, **Start at login**, Quit.
+
+First run asks for **Screen Recording** and **Accessibility** (System Settings → Privacy & Security).
+Quit and reopen the agent after granting.
+
+Build it yourself (Xcode command line tools):
 
 ```sh
 cd agent
-swift build -c release
-.build/release/macdesk-agent            # mirror mode (default): your real screen appears on the phone
-.build/release/macdesk-agent --extend   # extra empty display instead of mirroring
-.build/release/macdesk-agent --port 7070
+./make-app.sh                           # -> build/MacDesk Agent.app (universal, ad-hoc signed)
+swift build -c release && .build/release/macdesk-agent [--extend] [--port 7070] [--pair]   # or run the bare binary
 ```
-
-First run asks for **Screen Recording** and **Accessibility** for the terminal you run it from
-(System Settings → Privacy & Security). Restart the agent after granting.
 
 On first run (and with `--pair`) the agent prints a **pairing QR code**. Scan it with the phone camera:
 it opens MacDesk and saves the Mac (name, LAN + VPN addresses, port, secret). The secret lives in
@@ -44,11 +49,9 @@ reference frames. A VPN (Tailscale/WireGuard) on top is still recommended for re
 
 ## Android client
 
-```sh
-cd android
-gradle assembleDebug          # or open the folder in Android Studio
-adb install app/build/outputs/apk/debug/app-debug.apk
-```
+Download `MacDesk.apk` from a release (or `gradle assembleDebug` in `android/`, or open it in Android Studio).
+Works on phones, tablets, split-screen and Samsung DeX: the Mac display follows the window size
+(resizes settle for 300 ms first), and UI size **Auto** picks Retina on phones and native 1x on DeX/monitors.
 
 Tap a paired Mac to connect (or add one manually / paste a pairing link). Long-press to forget it.
 Back disconnects.
@@ -99,6 +102,17 @@ modifiers (Win/Meta key = ⌘, Alt = ⌥). Keys are sent as US-layout key codes.
 - **Wake-on-LAN**: the Mac's MAC comes with pairing (or the first connection). Every connect sends a magic
   packet; long-press a Mac → Wake. Needs "Wake for network access" on the Mac and the phone on the same LAN.
 
+## Releases
+
+CI (`.github/workflows/build.yml`) tests and builds both sides on every push; pushing a `v*` tag publishes
+a GitHub release with `MacDesk.apk` and `MacDesk-Agent.zip`. For APKs that update over each other, add a
+stable signing key once:
+
+```sh
+keytool -genkeypair -keystore release.jks -alias macdesk -keyalg RSA -keysize 4096 -validity 10000
+base64 -i release.jks | pbcopy   # -> repo secret ANDROID_KEYSTORE_B64; password -> ANDROID_KEYSTORE_PASSWORD
+```
+
 ## Roadmap
 
 - **F0** spike: virtual display at phone size, H.264 stream, basic touch ✅
@@ -106,4 +120,4 @@ modifiers (Win/Meta key = ⌘, Alt = ⌥). Keys are sent as US-layout key codes.
 - **F2** stream for remote/VPN: adaptive bitrate, HEVC, 120 Hz, local cursor, stats overlay, quality presets ✅
 - **F3** connection: QR pairing, saved hosts (LAN first, then VPN), Bonjour, auto-reconnect, encrypted channel ✅
 - **F4** integration: clipboard sync, audio, file transfer, Wake-on-LAN ✅
-- **F5** polish: menu bar app + login item, Android UI, DeX/tablet layout, CI builds
+- **F5** polish: menu bar app + login item, Android UI, DeX/tablet layout, CI builds + releases ✅

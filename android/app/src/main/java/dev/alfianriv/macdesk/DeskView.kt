@@ -82,11 +82,23 @@ class DeskView(context: Context, private var client: Client, private val prefs: 
         addView(toolbar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {}
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = client.attach(holder.surface, w, h)
-            override fun surfaceDestroyed(holder: SurfaceHolder) = client.detach()
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                // Debounced: dragging a DeX/split-screen window edge would otherwise rebuild the Mac display per frame.
+                removeCallbacks(attach)
+                postDelayed(attach, RESIZE_SETTLE_MS)
+            }
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                removeCallbacks(attach)
+                client.detach()
+            }
         })
         isFocusable = true
         isFocusableInTouchMode = true
+    }
+
+    private val attach = Runnable {
+        val holder = surface.holder
+        if (holder.surface.isValid && width > 0) client.attach(holder.surface, width, height)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -98,8 +110,7 @@ class DeskView(context: Context, private var client: Client, private val prefs: 
     /** Reconnect: swap in a fresh connection and re-send hello for the current surface. */
     fun setClient(c: Client) {
         client = c
-        val holder = surface.holder
-        if (holder.surface.isValid && width > 0) c.attach(holder.surface, width, height)
+        attach.run()
     }
 
     /** null hides the status banner. */
@@ -463,6 +474,7 @@ class DeskView(context: Context, private var client: Client, private val prefs: 
 
     companion object {
         private const val TAP_GAP = 250L
+        private const val RESIZE_SETTLE_MS = 300L
         private const val LOCAL_WINS_MS = 300L  // after local input, ignore the Mac's (older) cursor position
         private val POINTER_MSGS = setOf("mv", "dn", "up", "sc")
         private const val MAX_ZOOM = 4f

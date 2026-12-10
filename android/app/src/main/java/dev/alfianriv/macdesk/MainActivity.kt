@@ -16,7 +16,14 @@ import android.text.InputType
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.view.View
 import android.widget.Button
+import android.widget.HorizontalScrollView
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.SeekBar
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -90,28 +97,28 @@ class MainActivity : Activity() {
     private fun showHome() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.insetsController?.show(WindowInsets.Type.systemBars())
+        actionBar?.show()
 
         val maxFps = display?.supportedModes?.maxOf { it.refreshRate }?.toInt() ?: 60
-        val number = InputType.TYPE_CLASS_NUMBER
-        fun field(label: String, key: String?, def: String = "", type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply {
+        fun field(label: String, def: String = "", type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply {
             hint = label
             inputType = type
-            setText(key?.let { prefs.getString(it, def) } ?: def)
+            setText(def)
         }
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         hostList = list
 
-        val link = field("Paste pairing link (macdesk://pair?…)", null)
+        val link = field("Paste pairing link (macdesk://pair?…)")
         val pairButton = Button(this).apply {
             text = "Pair"
             setOnClickListener { if (pair(Uri.parse(link.text.toString().trim()))) { link.setText(""); renderHostList() } }
         }
 
-        val name = field("Name", null)
-        val addrs = field("Addresses, LAN first (192.168.1.5, 100.64.0.2)", null)
-        val port = field("Port", null, "7070", number)
-        val token = field("Token (from ~/.macdesk/secret)", null)
+        val name = field("Name")
+        val addrs = field("Addresses, LAN first (192.168.1.5, 100.64.0.2)")
+        val port = field("Port", "7070", InputType.TYPE_CLASS_NUMBER)
+        val token = field("Token (from ~/.macdesk/secret)")
         val add = Button(this).apply {
             text = "Add Mac"
             setOnClickListener {
@@ -124,9 +131,23 @@ class MainActivity : Activity() {
             }
         }
 
-        val scale = field("UI scale (2 = Retina, 3 = bigger)", "scale", "2", number)
-        val quality = field("Quality % (50 = light, 100 = sharp)", "quality", "100", number)
-        val fps = field("Max FPS (this phone: $maxFps)", "fps", "$maxFps", number)
+        // Stream settings: plain choices instead of numbers to type
+        val scale = choice("UI size", "scale", "auto",
+            "auto" to "Auto", "1" to "Native (more space)", "2" to "Retina", "3" to "Bigger")
+        val fps = choice("Frame rate", "fps", "$maxFps",
+            *listOf(60, maxFps).distinct().map { "$it" to "$it fps" }.toTypedArray())
+        val qualityLabel = TextView(this)
+        val quality = SeekBar(this).apply {
+            max = 5  // 50..100 in steps of 10
+            progress = ((prefs.getString("quality", "100")!!.toIntOrNull() ?: 100) - 50) / 10
+            fun label() { qualityLabel.text = "Quality: ${50 + progress * 10}%" + if (progress < 5) " (lighter on slow links)" else "" }
+            label()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) = label()
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+        }
         val cursor = CheckBox(this).apply {
             text = "Draw cursor locally (feels instant over VPN)"
             isChecked = prefs.getBoolean("localCursor", true)
@@ -137,13 +158,14 @@ class MainActivity : Activity() {
         }
         // read at connect time so edits apply without a separate save button
         streamPrefsReader = {
-            prefs.edit().putString("scale", scale.text.toString()).putString("quality", quality.text.toString())
-                .putString("fps", fps.text.toString()).putBoolean("localCursor", cursor.isChecked)
-                .putBoolean("audio", audio.isChecked).apply()
+            val q = 50 + quality.progress * 10
+            prefs.edit().putString("scale", scale.value()).putString("quality", "$q").putString("fps", fps.value())
+                .putBoolean("localCursor", cursor.isChecked).putBoolean("audio", audio.isChecked).apply()
             StreamPrefs(
-                scale = (scale.text.toString().toIntOrNull() ?: 2).coerceIn(1, 3),
-                fps = (fps.text.toString().toIntOrNull() ?: maxFps).coerceIn(30, 120),
-                quality = (quality.text.toString().toIntOrNull() ?: 100).coerceIn(50, 100) / 100.0,
+                // Auto: Retina on phones/tablets, native on DeX/external monitors (low density)
+                scale = scale.value().toIntOrNull() ?: if (resources.displayMetrics.density >= 2f) 2 else 1,
+                fps = fps.value().toIntOrNull() ?: maxFps,
+                quality = q / 100.0,
                 localCursor = cursor.isChecked,
                 audio = audio.isChecked,
             )
@@ -152,12 +174,13 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(64, 96, 64, 64)
-                addView(heading("MacDesk", 28f))
+                setPadding(dp(20), dp(16), dp(20), dp(32))
                 addView(list)
-                addView(heading("Pair", 18f)); addView(link); addView(pairButton)
-                addView(heading("Add manually", 18f)); listOf(name, addrs, port, token, add).forEach(::addView)
-                addView(heading("Stream", 18f)); listOf(scale, quality, fps, cursor, audio).forEach(::addView)
+                addView(heading("Pair a Mac"))
+                addView(hint("Run MacDesk Agent on the Mac and scan its QR code with the camera, or paste the link:"))
+                addView(link); addView(pairButton)
+                addView(section("Add manually", false, name, addrs, port, token, add))
+                addView(section("Stream settings", false, scale.view, fps.view, qualityLabel, quality, cursor, audio))
             })
         })
         renderHostList()
@@ -168,33 +191,97 @@ class MainActivity : Activity() {
     private fun renderHostList() {
         val list = hostList ?: return
         list.removeAllViews()
+        list.addView(heading("Your Macs"))
         val all = hosts.all()
-        if (all.isEmpty()) list.addView(TextView(this).apply {
-            text = "No Mac paired yet. Run macdesk-agent on the Mac and scan its QR code with the camera."
-            setPadding(0, 16, 0, 16)
-        })
-        for (h in all) list.addView(Button(this).apply {
-            val nearby = discovery.found[h.id]
-            text = if (nearby != null) "${h.name}  ● nearby" else h.name
-            setOnClickListener { start(h, streamPrefsReader()) }
-            setOnLongClickListener {
-                AlertDialog.Builder(this@MainActivity).setTitle(h.name)
-                    .setItems(arrayOf("Wake (Wake-on-LAN)", "Forget")) { _, which ->
-                        if (which == 0) wake(h)
-                        else AlertDialog.Builder(this@MainActivity).setTitle("Forget ${h.name}?")
-                            .setPositiveButton("Forget") { _, _ -> hosts.remove(h); renderHostList() }
-                            .setNegativeButton("Cancel", null).show()
-                    }.show()
-                true
-            }
-        })
+        if (all.isEmpty()) list.addView(hint("No Mac paired yet."))
+        for (h in all) list.addView(hostCard(h))
     }
 
-    private fun heading(text: String, size: Float) = TextView(this).apply {
-        this.text = text
-        textSize = size
-        setPadding(0, 32, 0, 8)
+    /** Tap = connect, long-press = Wake / Forget. */
+    private fun hostCard(h: Host) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            setColor(Color.argb(28, 128, 128, 128))
+        }
+        foreground = obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground)).use { it.getDrawable(0) }
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { bottomMargin = dp(10) }
+        addView(TextView(context).apply { text = h.name; textSize = 18f })
+        val nearby = discovery.found[h.id]
+        addView(TextView(context).apply {
+            text = if (nearby != null) "● On this network ($nearby)" else h.addresses.joinToString(" · ")
+            alpha = 0.7f
+        })
+        setOnClickListener { start(h, streamPrefsReader()) }
+        setOnLongClickListener {
+            AlertDialog.Builder(this@MainActivity).setTitle(h.name)
+                .setItems(arrayOf("Wake (Wake-on-LAN)", "Forget")) { _, which ->
+                    if (which == 0) wake(h)
+                    else AlertDialog.Builder(this@MainActivity).setTitle("Forget ${h.name}?")
+                        .setPositiveButton("Forget") { _, _ -> hosts.remove(h); renderHostList() }
+                        .setNegativeButton("Cancel", null).show()
+                }.show()
+            true
+        }
     }
+
+    private class Choice(val view: View, val value: () -> String)
+
+    /** Labelled radio group bound to a string pref. */
+    private fun choice(label: String, key: String, def: String, vararg options: Pair<String, String>): Choice {
+        val current = prefs.getString(key, def)
+        val group = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val ids = options.map { (value, text) ->
+            RadioButton(this).apply {
+                id = View.generateViewId()
+                this.text = text
+                group.addView(this)
+                if (value == current) group.check(id)
+            }.id to value
+        }
+        if (group.checkedRadioButtonId == -1) group.check(ids.first().first)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+            addView(TextView(context).apply { text = label })
+            addView(HorizontalScrollView(context).apply { addView(group) })
+        }
+        return Choice(box) { ids.first { it.first == group.checkedRadioButtonId }.second }
+    }
+
+    /** Collapsible section: a header row that shows/hides its children. */
+    private fun section(title: String, open: Boolean, vararg children: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            children.forEach(::addView)
+            visibility = if (open) View.VISIBLE else View.GONE
+        }
+        val header = heading((if (open) "▾ " else "▸ ") + title)
+        header.setOnClickListener {
+            val show = body.visibility != View.VISIBLE
+            body.visibility = if (show) View.VISIBLE else View.GONE
+            header.text = (if (show) "▾ " else "▸ ") + title
+        }
+        addView(header)
+        addView(body)
+    }
+
+    private fun heading(text: String) = TextView(this).apply {
+        this.text = text
+        textSize = 20f
+        setPadding(0, dp(24), 0, dp(8))
+    }
+
+    private fun hint(text: String) = TextView(this).apply {
+        this.text = text
+        alpha = 0.7f
+        setPadding(0, 0, 0, dp(8))
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     // --- share sheet: files -> ~/Downloads/MacDesk, text -> Mac clipboard -----------------------
 
@@ -266,6 +353,7 @@ class MainActivity : Activity() {
         client = c; desk = d; hostList = null
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        actionBar?.hide()
         window.insetsController?.apply {
             hide(WindowInsets.Type.systemBars())
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

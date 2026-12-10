@@ -7,7 +7,7 @@
     <application
         android:label="MacDesk"
         android:usesCleartextTraffic="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
         <!-- configChanges: rotation resizes the surface (=> new hello) instead of recreating the activity.
              adjustNothing: soft keyboard must not resize the surface, or the Mac display gets rebuilt. -->
         <activity

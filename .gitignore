@@ -9,3 +9,6 @@ android/local.properties
 android/.idea/
 *.iml
 .DS_Store
+android/release.jks
+*.jks
+agent/build/
