@@ -1,27 +1,40 @@
 package dev.alfianriv.macdesk
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.view.Surface
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+
+/** What the phone asks the Mac for; sent in every hello. */
+data class StreamPrefs(
+    val scale: Int,          // UI size: phone pixels per Mac point
+    val fps: Int,            // max frame rate (phone refresh rate by default)
+    val quality: Double,     // encoded size as a fraction of the screen (0.5..1)
+    val localCursor: Boolean,
+)
 
 /**
  * One TCP connection to macdesk-agent.
- * Out: newline JSON (hello + input). In: [u32 len][u8 flags][Annex-B H.264].
+ * Out: newline JSON. In: [u32 len][u8 flags][payload] — see the protocol comment in the agent's main.swift.
  */
 class Client(
     private val host: String,
     private val port: Int,
     private val token: String,
-    private val scale: Int,
+    private val prefs: StreamPrefs,
+    private val onInfo: (JSONObject) -> Unit,   // reader thread
     private val onError: (String) -> Unit,
 ) {
     private val socket = Socket()
@@ -33,9 +46,13 @@ class Client(
     private var surface: Surface? = null
     private var width = 0
     private var height = 0
+    private var mime = MediaFormat.MIMETYPE_VIDEO_AVC
+    private var encW = 0
+    private var encH = 0
     private var codec: MediaCodec? = null
     private var inputSlots = LinkedBlockingQueue<Int>()
     private var lastConfig: ByteArray? = null
+    private val decoded = AtomicInteger()
 
     fun connect() = writer.execute {
         try {
@@ -53,7 +70,14 @@ class Client(
             releaseCodec()
             surface = s; width = w; height = h
         }
-        send(JSONObject().put("t", "hello").put("token", token).put("w", w).put("h", h).put("scale", scale))
+        // hint the compositor so 120 Hz panels don't drop to 60 for "video"
+        runCatching { s.setFrameRate(prefs.fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        send(
+            JSONObject().put("t", "hello").put("token", token).put("w", w).put("h", h)
+                .put("scale", prefs.scale).put("fps", prefs.fps).put("q", prefs.quality)
+                .put("codecs", JSONArray(if (HEVC_SUPPORTED) listOf("hevc", "h264") else listOf("h264")))
+                .put("lc", prefs.localCursor)
+        )
     }
 
     fun detach() = synchronized(lock) {
@@ -72,6 +96,9 @@ class Client(
         }
     }
 
+    /** Frames rendered since the last call. */
+    fun takeDecodedFrames() = decoded.getAndSet(0)
+
     fun close() {
         closed = true
         runCatching { socket.close() }
@@ -87,19 +114,33 @@ class Client(
                 val flags = input.readUnsignedByte()
                 val buf = ByteArray(len)
                 input.readFully(buf)
-                onPacket(flags, buf)
+                when (flags) {
+                    FLAG_PING -> send(JSONObject().put("t", "pong").put("ts", ByteBuffer.wrap(buf).long))
+                    FLAG_JSON -> onJson(JSONObject(String(buf)))
+                    else -> onVideo(flags, buf)
+                }
             }
         } catch (e: Exception) {
             fail("Disconnected: ${e.message}")
         }
     }
 
-    private fun onPacket(flags: Int, data: ByteArray) {
+    private fun onJson(json: JSONObject) {
+        // stream info arrives before the first config of every (re)started stream
+        if (json.has("w")) synchronized(lock) {
+            mime = if (json.optString("codec") == "hevc") MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            encW = json.getInt("w"); encH = json.getInt("h")
+            releaseCodec()
+        }
+        onInfo(json)
+    }
+
+    private fun onVideo(flags: Int, data: ByteArray) {
         val slots: LinkedBlockingQueue<Int>
         val c: MediaCodec
         synchronized(lock) {
-            if (flags and FLAG_CONFIG != 0) {
-                if (codec != null && data.contentEquals(lastConfig)) return  // repeated SPS/PPS on keyframes
+            if (flags == FLAG_CONFIG) {
+                if (codec != null && data.contentEquals(lastConfig)) return  // repeated parameter sets on keyframes
                 startCodec(data)
                 return
             }
@@ -111,7 +152,7 @@ class Client(
         try {
             c.getInputBuffer(idx)!!.apply { clear(); put(data) }
             c.queueInputBuffer(idx, 0, data.size, System.nanoTime() / 1000,
-                if (flags and FLAG_KEY != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                if (flags == FLAG_KEY) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
         } catch (_: IllegalStateException) {
             // codec was released by detach()/attach() mid-frame; next config restarts it
         }
@@ -122,16 +163,18 @@ class Client(
         releaseCodec()
         val s = surface ?: return
         val slots = LinkedBlockingQueue<Int>()
-        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val c = MediaCodec.createDecoderByType(mime)
         c.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) { slots.offer(index) }
             override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                 codec.releaseOutputBuffer(index, true)  // render immediately, no pacing
+                decoded.incrementAndGet()
             }
             override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) { fail("Decoder error: ${e.diagnosticInfo}") }
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
         })
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        // Encoded size may be smaller than the surface ("quality"); the decoder scales to fit.
+        val format = MediaFormat.createVideoFormat(mime, if (encW > 0) encW else width, if (encH > 0) encH else height).apply {
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
         }
@@ -161,5 +204,15 @@ class Client(
     companion object {
         const val FLAG_CONFIG = 1
         const val FLAG_KEY = 2
+        const val FLAG_PING = 4
+        const val FLAG_JSON = 8
+
+        /** Hardware HEVC decoder present? Software HEVC is too slow to be worth it. */
+        val HEVC_SUPPORTED: Boolean by lazy {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                !info.isEncoder && info.isHardwareAccelerated &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
+            }
+        }
     }
 }

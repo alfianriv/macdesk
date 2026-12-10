@@ -39,6 +39,7 @@ class Toolbar(context: Context, private val desk: DeskView) : HorizontalScrollVi
         button("Mission") { desk.press("up", "ctrl") }
         button("Spotlight") { desk.press("space", "cmd") }
         button("1:1") { desk.resetZoom() }
+        button("📊") { desk.toggleStats() }
         button("✕") { toggle() }
 
         // stay clear of the camera cutout / rounded corners

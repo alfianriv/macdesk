@@ -1,6 +1,11 @@
 package dev.alfianriv.macdesk
 
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.os.SystemClock
+import android.util.Base64
+import android.util.TypedValue
 import android.text.InputType
 import android.view.Gravity
 import android.view.InputDevice
@@ -16,6 +21,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -31,9 +38,18 @@ import kotlin.math.hypot
  * Trackpad mode: move = cursor, tap = click, tap-then-drag = drag, double-tap = double click
  * Both:          2-finger drag = scroll, pinch = local zoom, 3-finger tap = toolbar
  */
-class DeskView(context: Context, private val client: Client, private val scale: Int) : FrameLayout(context) {
+class DeskView(context: Context, private val client: Client, private val prefs: StreamPrefs) : FrameLayout(context) {
 
+    private val scale = prefs.scale
     private val surface = SurfaceView(context)
+    private val cursorView = ImageView(context).apply { visibility = GONE }
+    private val stats = TextView(context).apply {
+        setTextColor(Color.WHITE)
+        setBackgroundColor(Color.argb(150, 0, 0, 0))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setPadding(16, 8, 16, 8)
+        visibility = GONE
+    }
     private val toolbar = Toolbar(context, this)
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
 
@@ -52,6 +68,9 @@ class DeskView(context: Context, private val client: Client, private val scale: 
 
     init {
         addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        // cursor: size = Mac points * scale (phone px per point) * zoom
+        addView(cursorView, LayoutParams(0, 0))
+        addView(stats, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START))
         addView(toolbar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {}
@@ -82,6 +101,7 @@ class DeskView(context: Context, private val client: Client, private val scale: 
         surface.layoutParams = LayoutParams((width * zoom).toInt(), (height * zoom).toInt())
         surface.translationX = panX
         surface.translationY = panY
+        placeCursor()
     }
 
     /** Keep the trackpad cursor on screen while zoomed. */
@@ -338,6 +358,56 @@ class DeskView(context: Context, private val client: Client, private val scale: 
         toolbar.refresh()
     }
 
+    // --- local cursor + stats (agent info) ---------------------------------------------------
+
+    private var lastLocalMove = 0L
+    private var cursorHidden = false
+    private var hotX = 0f; private var hotY = 0f
+    private var cursorW = 0f; private var cursorH = 0f
+
+    /** Agent JSON (UI thread): cursor position/shape and once-a-second stats. */
+    fun onInfo(json: JSONObject) {
+        if (json.has("cx")) {
+            val x = json.getDouble("cx").toFloat()
+            if (x < 0) { cursorHidden = true; placeCursor(); return }
+            // Mac-side moves (apps, other inputs) sync back unless the user is driving right now.
+            if (SystemClock.uptimeMillis() - lastLocalMove > LOCAL_WINS_MS) {
+                curX = x; curY = json.getDouble("cy").toFloat()
+                cursorHidden = false
+                placeCursor()
+            }
+        }
+        if (json.has("cur")) {
+            val png = Base64.decode(json.getString("cur"), Base64.DEFAULT)
+            cursorView.setImageBitmap(BitmapFactory.decodeByteArray(png, 0, png.size))
+            hotX = json.getDouble("hx").toFloat(); hotY = json.getDouble("hy").toFloat()
+            cursorW = json.getDouble("cw").toFloat(); cursorH = json.getDouble("ch").toFloat()
+            placeCursor()
+        }
+        if (json.has("rtt")) {
+            stats.text = "${json.optString("codec")}  ${client.takeDecodedFrames()} fps (enc ${json.getInt("efps")})  " +
+                "${json.getInt("rtt")} ms  ${json.getInt("kbps") / 1000.0} Mbps"
+        }
+    }
+
+    fun toggleStats() {
+        stats.visibility = if (stats.visibility == VISIBLE) GONE else VISIBLE
+    }
+
+    private fun placeCursor() {
+        if (!prefs.localCursor || cursorW == 0f || cursorHidden || width == 0) {
+            cursorView.visibility = GONE
+            return
+        }
+        val k = scale * zoom  // phone px per Mac point
+        val lp = cursorView.layoutParams
+        val w = (cursorW * k).toInt(); val h = (cursorH * k).toInt()
+        if (lp.width != w || lp.height != h) { lp.width = w; lp.height = h; cursorView.layoutParams = lp }
+        cursorView.translationX = panX + curX * width * zoom - hotX * k
+        cursorView.translationY = panY + curY * height * zoom - hotY * k
+        cursorView.visibility = VISIBLE
+    }
+
     // --- helpers ----------------------------------------------------------------------------
 
     private fun click(x: Float, y: Float, button: Int) {
@@ -356,7 +426,15 @@ class DeskView(context: Context, private val client: Client, private val scale: 
     private fun pos(t: String, x: Float, y: Float, mods: List<String> = emptyList()) =
         JSONObject().put("t", t).put("x", x.toDouble()).put("y", y.toDouble()).put("m", JSONArray(mods + sticky))
 
-    private fun send(msg: JSONObject) = client.send(msg)
+    private fun send(msg: JSONObject) {
+        if (msg.optString("t") in POINTER_MSGS) {
+            curX = msg.getDouble("x").toFloat(); curY = msg.getDouble("y").toFloat()
+            lastLocalMove = SystemClock.uptimeMillis()
+            cursorHidden = false
+            placeCursor()
+        }
+        client.send(msg)
+    }
 
     private fun span(e: MotionEvent) = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
     private fun cx(e: MotionEvent) = (0 until e.pointerCount).map { e.getX(it) }.average().toFloat()
@@ -364,6 +442,8 @@ class DeskView(context: Context, private val client: Client, private val scale: 
 
     companion object {
         private const val TAP_GAP = 250L
+        private const val LOCAL_WINS_MS = 300L  // after local input, ignore the Mac's (older) cursor position
+        private val POINTER_MSGS = setOf("mv", "dn", "up", "sc")
         private const val MAX_ZOOM = 4f
         private const val PAD_GAIN = 1.2f
         private const val WHEEL_STEP = 40f

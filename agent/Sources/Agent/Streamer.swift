@@ -3,25 +3,35 @@ import Foundation
 import ScreenCaptureKit
 import VideoToolbox
 
-/// ScreenCaptureKit -> VideoToolbox H.264 (low-latency) -> Annex-B packets.
-/// Packet flags: bit0 = codec config (SPS/PPS), bit1 = keyframe.
+/// ScreenCaptureKit -> VideoToolbox (HEVC or H.264, low-latency) -> Annex-B packets.
 final class Streamer: NSObject, SCStreamOutput {
-    enum Flag { static let config: UInt8 = 1, key: UInt8 = 2 }
+    enum Codec: String { case hevc, h264 }
+
+    struct Config {
+        var width: Int       // encoded size (may be below the display size: "quality" preset)
+        var height: Int
+        var fps: Int
+        var codec: Codec
+        var showsCursor: Bool
+        var bitrate: Int
+    }
 
     private let displayID: CGDirectDisplayID
-    private let width: Int, height: Int
+    private(set) var config: Config
     private let queue = DispatchQueue(label: "macdesk.stream")
-    private let send: (UInt8, Data) -> Void
+    /// (isConfig, isKey, Annex-B payload)
+    private let output: (Bool, Bool, Data) -> Void
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
-    /// Set by the session when it had to drop frames; next frame is forced to a keyframe.
+    private var frames = 0
+
+    /// Set when frames had to be dropped; next frame is forced to a keyframe.
     var forceKeyframe = false
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, send: @escaping (UInt8, Data) -> Void) {
+    init(displayID: CGDirectDisplayID, config: Config, output: @escaping (Bool, Bool, Data) -> Void) {
         self.displayID = displayID
-        self.width = width
-        self.height = height
-        self.send = send
+        self.config = config
+        self.output = output
     }
 
     func start() async throws {
@@ -35,14 +45,12 @@ final class Streamer: NSObject, SCStreamOutput {
         }
         guard let scDisplay else { throw NSError(domain: "macdesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "display not found in ScreenCaptureKit"]) }
 
-        try makeEncoder()
-
         let cfg = SCStreamConfiguration()
-        cfg.width = width
-        cfg.height = height
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        cfg.width = config.width
+        cfg.height = config.height
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.fps))
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        cfg.showsCursor = true
+        cfg.showsCursor = config.showsCursor
         cfg.queueDepth = 3
 
         let s = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: []), configuration: cfg, delegate: nil)
@@ -58,27 +66,46 @@ final class Streamer: NSObject, SCStreamOutput {
         encoder = nil
     }
 
-    private func makeEncoder() throws {
-        var session: VTCompressionSession?
-        let spec = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue] as CFDictionary
-        let status = VTCompressionSessionCreate(
-            allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_H264,
-            encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
-            outputCallback: nil, refcon: nil, compressionSessionOut: &session)
-        guard status == noErr, let session else { throw NSError(domain: "macdesk", code: Int(status)) }
+    func setBitrate(_ bps: Int) {
+        config.bitrate = bps
+        guard let encoder else { return }
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        // cap bursts (keyframes) at 1.5x the average over one second
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bps * 3 / 16), NSNumber(value: 1)] as CFArray)
+    }
 
-        let props: [CFString: CFTypeRef] = [
-            kVTCompressionPropertyKey_RealTime: kCFBooleanTrue,
-            kVTCompressionPropertyKey_AllowFrameReordering: kCFBooleanFalse,
-            kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_High_AutoLevel,
-            kVTCompressionPropertyKey_AverageBitRate: NSNumber(value: 15_000_000),
-            kVTCompressionPropertyKey_ExpectedFrameRate: NSNumber(value: 60),
-            // Screen content is mostly static; keyframes are forced on demand instead.
-            kVTCompressionPropertyKey_MaxKeyFrameInterval: NSNumber(value: 600),
-        ]
-        for (k, v) in props { VTSessionSetProperty(session, key: k, value: v) }
-        VTCompressionSessionPrepareToEncodeFrames(session)
-        encoder = session
+    /// Encoded frames since the last call.
+    func takeFrameCount() -> Int { queue.sync { defer { frames = 0 }; return frames } }
+
+    /// Creates the encoder (call before start). Picks the codec actually used: see `config.codec`.
+    func prepare() throws {
+        // HEVC first if asked; fall back to H.264 when this Mac can't do low-latency HEVC.
+        for codec in config.codec == .hevc ? [Codec.hevc, .h264] : [.h264] {
+            var session: VTCompressionSession?
+            let spec = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue] as CFDictionary
+            let status = VTCompressionSessionCreate(
+                allocator: nil, width: Int32(config.width), height: Int32(config.height),
+                codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
+                outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+            guard status == noErr, let session else { continue }
+
+            let props: [CFString: CFTypeRef] = [
+                kVTCompressionPropertyKey_RealTime: kCFBooleanTrue,
+                kVTCompressionPropertyKey_AllowFrameReordering: kCFBooleanFalse,
+                kVTCompressionPropertyKey_ProfileLevel: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel,
+                kVTCompressionPropertyKey_ExpectedFrameRate: NSNumber(value: config.fps),
+                // Screen content is mostly static; keyframes are forced on demand instead.
+                kVTCompressionPropertyKey_MaxKeyFrameInterval: NSNumber(value: 600),
+            ]
+            for (k, v) in props { VTSessionSetProperty(session, key: k, value: v) }
+            VTCompressionSessionPrepareToEncodeFrames(session)
+            encoder = session
+            config.codec = codec
+            setBitrate(config.bitrate)
+            return
+        }
+        throw NSError(domain: "macdesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "no usable video encoder"])
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -101,37 +128,50 @@ final class Streamer: NSObject, SCStreamOutput {
     }
 
     private func emit(_ sb: CMSampleBuffer) {
+        frames += 1
         let notSync = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]])?
             .first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
         let isKey = !notSync
-        let startCode: [UInt8] = [0, 0, 0, 1]
 
         if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
-            var count = 0
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil,
-                                                               parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
-            var config = Data()
-            for i in 0..<count {
-                var ptr: UnsafePointer<UInt8>?
-                var size = 0
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &ptr,
-                                                                   parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if let ptr { config.append(contentsOf: startCode); config.append(ptr, count: size) }
-            }
-            send(Flag.config, config)
+            output(true, false, parameterSets(fmt))
         }
 
         guard let block = CMSampleBufferGetDataBuffer(sb) else { return }
         var data = Data(count: CMBlockBufferGetDataLength(block))
         data.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) }
 
-        // AVCC (4-byte big-endian lengths) -> Annex-B (start codes), in place.
+        // AVCC/HVCC (4-byte big-endian lengths) -> Annex-B (start codes), in place.
         var i = 0
         while i + 4 <= data.count {
             let len = Int(data[i]) << 24 | Int(data[i + 1]) << 16 | Int(data[i + 2]) << 8 | Int(data[i + 3])
-            data.replaceSubrange(i..<i + 4, with: startCode)
+            data.replaceSubrange(i..<i + 4, with: Self.startCode)
             i += 4 + len
         }
-        send(isKey ? Flag.key : 0, data)
+        output(false, isKey, data)
     }
+
+    /// SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) as Annex-B.
+    private func parameterSets(_ fmt: CMFormatDescription) -> Data {
+        let hevc = config.codec == .hevc
+        func get(_ i: Int, _ ptr: UnsafeMutablePointer<UnsafePointer<UInt8>?>?, _ size: UnsafeMutablePointer<Int>?, _ count: UnsafeMutablePointer<Int>?) {
+            if hevc {
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: ptr, parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: nil)
+            } else {
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: ptr, parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: nil)
+            }
+        }
+        var count = 0
+        get(0, nil, nil, &count)
+        var out = Data()
+        for i in 0..<count {
+            var ptr: UnsafePointer<UInt8>?
+            var size = 0
+            get(i, &ptr, &size, nil)
+            if let ptr { out.append(contentsOf: Self.startCode); out.append(ptr, count: size) }
+        }
+        return out
+    }
+
+    private static let startCode: [UInt8] = [0, 0, 0, 1]
 }

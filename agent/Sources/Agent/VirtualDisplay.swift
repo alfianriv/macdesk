@@ -9,7 +9,7 @@ final class VirtualDisplay {
     var id: CGDirectDisplayID { display.displayID }
 
     /// pixelW/pixelH = phone pixels, scale = backing scale (2 => HiDPI).
-    init?(pixelW: Int, pixelH: Int, scale: Int, mirrorMain: Bool) {
+    init?(pixelW: Int, pixelH: Int, scale: Int, refreshRate: Int, mirrorMain: Bool) {
         let pointW = pixelW / scale, pointH = pixelH / scale
         let physical = CGMainDisplayID()
 
@@ -27,7 +27,7 @@ final class VirtualDisplay {
         guard let d = CGVirtualDisplay(descriptor: desc) else { return nil }
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = scale > 1 ? 1 : 0
-        settings.modes = [CGVirtualDisplayMode(width: UInt32(pointW), height: UInt32(pointH), refreshRate: 60)]
+        settings.modes = [CGVirtualDisplayMode(width: UInt32(pointW), height: UInt32(pointH), refreshRate: Double(refreshRate))]
         guard d.apply(settings) else { return nil }
         display = d
 

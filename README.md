@@ -41,7 +41,17 @@ gradle assembleDebug          # or open the folder in Android Studio
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Enter the Mac IP (or Tailscale name), port, token and scale (2 = Retina) → Connect. Back disconnects.
+Enter the Mac IP (or Tailscale name), port and token → Connect. Back disconnects. Stream options:
+
+- **UI scale**: 2 = Retina, 3 = bigger UI (less desktop space)
+- **Quality %**: encodes at a fraction of the screen size and scales up on the phone (50 = light for slow links)
+- **Max FPS**: defaults to the phone's refresh rate (120 on 120 Hz panels)
+- **Draw cursor locally**: the Mac sends cursor shape + position; the phone draws it, so pointing feels instant over VPN
+
+Bitrate adapts on its own: the agent pings through the video queue, so the RTT includes any backlog;
+it backs off fast (×0.75) when queueing shows up and creeps back (×1.08) when the link is clear.
+HEVC is used when the phone has a hardware HEVC decoder and the Mac can encode it, else H.264.
+Toolbar 📊 shows codec, decoded/encoded fps, RTT and bitrate.
 
 Two input modes, switched from the toolbar (**3-finger tap** shows/hides it):
 
@@ -65,7 +75,7 @@ modifiers (Win/Meta key = ⌘, Alt = ⌥). Keys are sent as US-layout key codes.
 
 - **F0** spike: virtual display at phone size, H.264 stream, basic touch ✅
 - **F1** input: trackpad mode, modifier toolbar, pinch zoom, Bluetooth/DeX keyboard + mouse ✅
-- **F2** stream for remote/VPN: adaptive bitrate, HEVC, 120 Hz, local cursor, stats overlay, scale presets
+- **F2** stream for remote/VPN: adaptive bitrate, HEVC, 120 Hz, local cursor, stats overlay, quality presets ✅
 - **F3** connection: saved hosts (LAN first, then VPN), auto-reconnect, QR pairing, Bonjour, TLS
 - **F4** integration: clipboard sync, audio, file transfer, Wake-on-LAN
 - **F5** polish: menu bar app + login item, Android UI, DeX/tablet layout, CI builds
