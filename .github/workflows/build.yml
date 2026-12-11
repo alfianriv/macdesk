@@ -39,6 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build MacDesk Agent.app
+        env:
+          UNIVERSAL: "1"
         run: ./agent/make-app.sh "${GITHUB_REF_NAME#v}"
       - run: cd agent/build && ditto -c -k --keepParent "MacDesk Agent.app" ../../MacDesk-Agent.zip
       - uses: actions/upload-artifact@v4

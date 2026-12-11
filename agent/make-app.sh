@@ -6,10 +6,17 @@ cd "$(dirname "$0")"
 VERSION="${1:-0.0.0}"
 APP="build/MacDesk Agent.app"
 
-swift build -c release --arch arm64 --arch x86_64
+# Universal (arm64 + x86_64) needs full Xcode (xcbuild); Command Line Tools build this Mac's arch only.
+if [ "${UNIVERSAL:-0}" = 1 ]; then
+    swift build -c release --arch arm64 --arch x86_64
+    BIN=.build/apple/Products/Release/macdesk-agent
+else
+    swift build -c release
+    BIN=.build/release/macdesk-agent
+fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp .build/apple/Products/Release/macdesk-agent "$APP/Contents/MacOS/macdesk-agent"
+cp "$BIN" "$APP/Contents/MacOS/macdesk-agent"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
