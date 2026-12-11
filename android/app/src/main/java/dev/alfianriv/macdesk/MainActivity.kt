@@ -96,7 +96,7 @@ class MainActivity : Activity() {
 
     private fun showHome() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.insetsController?.show(WindowInsets.Type.systemBars())
+        window.decorView.windowInsetsController?.show(WindowInsets.Type.systemBars())
         actionBar?.show()
 
         val maxFps = display?.supportedModes?.maxOf { it.refreshRate }?.toInt() ?: 60
@@ -354,7 +354,7 @@ class MainActivity : Activity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         actionBar?.hide()
-        window.insetsController?.apply {
+        window.decorView.windowInsetsController?.apply {
             hide(WindowInsets.Type.systemBars())
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
